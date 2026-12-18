@@ -1,0 +1,487 @@
+---
+title: "Does migratory status predict avian egg shape beyond flight ability?"
+author: "Jolene Roohan, Ahmed Sajanlal"
+date: "2026-12-18"
+output:
+  html_document:
+    code_folding: hide
+bibliography: BIOL3140.bib
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(readxl)
+library(ape)
+library(nlme)
+library(geiger)
+library(MuMIn)
+library(phytools)
+library(future)
+library(future.apply)
+```
+
+```{r data-join}
+# Egg shape: one row per species from Stoddard et al.
+egg_raw <- read_excel("aaj1945_datas1_egg_shape_by_species_v2.xlsx",
+                      sheet = "Supplemental Data File S1")
+
+egg <- egg_raw %>%
+  filter(!is.na(Species), Species != "NA", Order != "EXTINCT") %>%   # drop blank and extinct rows
+  mutate(species = str_remove(Species, "1$"),                        # "Junco hyemalis1" -> "Junco hyemalis"
+         species = str_trim(species),
+         species = str_replace_all(species, " ", "_"),               # Genus_species, as in the trees
+         species = recode(species,                                   # 4 names updated to BirdTree taxonomy
+                          Caprimulgus_vexillarius = "Macrodipteryx_vexillarius",
+                          Burhinus_vermicularis   = "Burhinus_vermiculatus",
+                          Amaurornis_olivaceus    = "Amaurornis_olivacea",
+                          Bubo_scandiacus         = "Bubo_scandiaca")) %>%
+  group_by(species) %>%
+  summarise(asym = mean(Asymmetry),
+            ellip = mean(Ellipticity),
+            n_eggs = sum(`Number of eggs`))                          # species with several rows are averaged
+
+# AVONET (Tobias et al. 2022), BirdTree taxonomy (AVONET3_BirdTree sheet saved as csv)
+avonet <- read_csv("avonet_birdtree.csv", show_col_types = FALSE) %>%
+  mutate(species = str_replace_all(Species3, " ", "_")) %>%
+  dplyr::select(species, Order3, Family3, HWI = `Hand-Wing.Index`, Mass, Migration)
+
+# Egg species with no AVONET match
+unmatched <- anti_join(egg, avonet, by = "species")
+
+egg_dat <- egg %>%
+  left_join(avonet, by = "species") %>%
+  filter(!is.na(asym), !is.na(ellip), !is.na(HWI), !is.na(Mass), !is.na(Migration)) %>%
+  mutate(
+    log_mass = log(Mass),
+    migration = factor(Migration, levels = 1:3,
+                       labels = c("sedentary", "partial", "migratory")),
+    migrant = factor(if_else(Migration == 1, "sedentary", "migrant"),
+                     levels = c("sedentary", "migrant"))
+  )
+
+n_egg      <- nrow(egg)
+n_matched  <- nrow(egg_dat)
+n_unmatch  <- nrow(unmatched)
+```
+
+```{r phylogeny}
+# 100 BirdTree trees (Hackett backbone) from vertlife.org/phylosubsets
+phy <- read.nexus("hackett_allspecies_100trees_1388sp.nex")
+
+sp <- intersect(phy[[1]]$tip.label, egg_dat$species)  # species in both the data and the trees
+phy2 <- lapply(phy, function(tree) keep.tip(tree, sp)) # prune every tree
+
+egg_dat <- egg_dat %>% filter(species %in% sp)
+
+n_trees   <- length(phy2)
+n_species <- nrow(egg_dat)
+n_notree  <- n_matched - n_species                     # matched AVONET but missing from the trees
+mig_n     <- table(egg_dat$migration)
+```
+
+```{r collinearity}
+# How much do flight ability and migration overlap?
+hwi_by_mig <- egg_dat %>%
+  group_by(migration) %>%
+  summarise(n = n(),
+            mean_HWI = mean(HWI),
+            mean_asym = mean(asym),
+            mean_ellip = mean(ellip))
+
+hwi_mig_cor <- cor(egg_dat$HWI, egg_dat$Migration, method = "spearman")
+```
+
+```{r pgls-functions}
+# Model set: right-hand sides; the response (asym or ellip) is added in fit_models()
+forms <- list(
+  mass        = ~ log_mass,                          # body-size baseline
+  hwi         = ~ HWI + log_mass,                    # Stoddard et al. flight-ability model
+  mig         = ~ migration + log_mass,              # migration alone (3 levels)
+  hwi_mig     = ~ HWI + migration + log_mass,        # key model: does migration add to HWI?
+  hwi_migrant = ~ HWI + migrant + log_mass           # same, migrants vs. sedentary (2 levels)
+)
+
+# Fit every model in forms for one tree and one response, under
+# Brownian motion ("BM"), Ornstein-Uhlenbeck ("OU") or Pagel's lambda ("lambda")
+fit_models <- function(tree, resp, evo_model = "BM", dat = egg_dat) {
+  lapply(forms, function(f) {
+    f_full <- as.formula(paste(resp, "~", as.character(f)[2]))
+    fit_one <- function(start, ctrl = glsControl()) {
+      if (evo_model == "BM") {
+        cs <- corBrownian(1, phy = tree, form = ~species)
+      } else if (evo_model == "OU") {
+        cs <- corMartins(start, phy = tree, form = ~species)
+      } else {
+        cs <- corPagel(start, phy = tree, form = ~species)   # lambda estimated by ML
+      }
+      gls(f_full, correlation = cs, data = dat, method = "ML", control = ctrl)
+    }
+    starts <- if (evo_model == "OU") c(0, 1) else if (evo_model == "lambda") c(1, 0.5) else 1
+    out <- NULL
+    for (st in starts) {                                     
+      if (is.null(out)) out <- tryCatch(fit_one(st), error = function(e) NULL)
+    }
+    if (is.null(out) && evo_model != "BM") {                
+      out <- tryCatch(fit_one(starts[1], glsControl(opt = "optim")), error = function(e) NULL)
+    }
+    out
+  })
+}
+
+# AICc, delta AICc and AIC weights for a list of fits 
+aic_table <- function(fits) {
+  fits <- fits[!sapply(fits, is.null)]                
+  if (length(fits) == 0) {
+    return(data.frame(model = character(0), AICc = numeric(0), dAICc = numeric(0), weight = numeric(0)))
+  }
+  aic <- sapply(fits, MuMIn::AICc)
+  w <- geiger::aicw(aic)
+  data.frame(model = names(aic), AICc = aic, dAICc = w$delta, weight = w$w,
+             row.names = NULL)
+}
+
+# One row of results for one tree, one response, one evolutionary model
+tree_summary <- function(tree, resp, evo_model, dat = egg_dat) {
+  f <- fit_models(tree, resp, evo_model, dat)
+  tab <- aic_table(f)
+  get_aic  <- function(m) { x <- tab$AICc[tab$model == m]; if (length(x) == 0) NA else x }
+  get_coef <- function(m, term) if (is.null(f[[m]])) NA else summary(f[[m]])$tTable[term, "Value"]
+  get_p    <- function(m, term) if (is.null(f[[m]])) NA else anova(f[[m]], type = "marginal")[term, "p-value"]
+  data.frame(
+    response       = resp,
+    evo_model      = evo_model,
+    n_failed       = length(forms) - nrow(tab),
+    best           = if (nrow(tab) > 0) tab$model[which.min(tab$AICc)] else NA,
+    dAICc_mig      = get_aic("hwi") - get_aic("hwi_mig"),       # > 2: adding migration helps
+    dAICc_migrant  = get_aic("hwi") - get_aic("hwi_migrant"),
+    coef_partial   = get_coef("hwi_mig", "migrationpartial"),
+    coef_migratory = get_coef("hwi_mig", "migrationmigratory"),
+    coef_migrant   = get_coef("hwi_migrant", "migrantmigrant"),
+    p_migration    = get_p("hwi_mig", "migration"),
+    p_migrant      = get_p("hwi_migrant", "migrant")
+  )
+}
+```
+
+```{r pgls-tree1-run, eval=FALSE}
+# under BM, OU and Pagel's lambda for both responses, plus phylogenetic signal. Saves tree1_results.RDS.
+tree1 <- phy2[[1]]
+
+t_tree1 <- system.time({
+  fits_tree1 <- list(
+    asym_BM  = fit_models(tree1, "asym", "BM"),
+    asym_OU  = fit_models(tree1, "asym", "OU"),
+    ellip_BM = fit_models(tree1, "ellip", "BM"),
+    ellip_OU = fit_models(tree1, "ellip", "OU"),
+    asym_lambda  = fit_models(tree1, "asym", "lambda"),
+    ellip_lambda = fit_models(tree1, "ellip", "lambda")
+  )
+})
+t_tree1   
+
+# Phylogenetic signal (Pagel's lambda) in each egg-shape variable
+lambda_asym  <- phylosig(tree1, setNames(egg_dat$asym, egg_dat$species), method = "lambda", test = TRUE)
+lambda_ellip <- phylosig(tree1, setNames(egg_dat$ellip, egg_dat$species), method = "lambda", test = TRUE)
+
+saveRDS(list(fits = fits_tree1, lambda_asym = lambda_asym, lambda_ellip = lambda_ellip),
+        "tree1_results.RDS")
+```
+
+```{r pgls-many-trees-run, eval=FALSE}
+# BM and lambda run on all trees, OU (the poorest-fitting of the two estimated models) on 5 trees.
+# (We first ran BM + OU, then added lambda on all trees with the same code.)
+n_ou_trees <- 5
+
+runs <- bind_rows(
+  expand_grid(tree = seq_along(phy2), response = c("asym", "ellip"), evo_model = "BM"),
+  expand_grid(tree = seq_len(n_ou_trees), response = c("asym", "ellip"), evo_model = "OU"),
+  expand_grid(tree = seq_along(phy2), response = c("asym", "ellip"), evo_model = "lambda")
+)
+
+plan(multisession, workers = max(1, availableCores(omit = 2)))
+set.seed(3140)
+
+t_trees <- system.time({
+  tree_l <- future_lapply(
+    seq_len(nrow(runs)),
+    function(i) {
+      tree_summary(phy2[[runs$tree[i]]], runs$response[i], runs$evo_model[i]) %>%
+        mutate(tree = runs$tree[i])
+    },
+    future.seed = TRUE,
+    future.chunk.size = 1,      
+    future.packages = c("nlme", "ape", "MuMIn", "geiger", "dplyr"),
+    future.globals = c("phy2", "runs", "egg_dat", "forms", "fit_models", "aic_table", "tree_summary")
+  )
+})
+plan(sequential)
+t_trees
+
+tree_results <- bind_rows(tree_l)
+saveRDS(tree_results, "tree_results.RDS")
+```
+
+```{r pgls-tree1-summary}
+tree1_res  <- readRDS("tree1_results.RDS")
+fits_tree1 <- tree1_res$fits
+
+# AICc table for one response: BM, OU and lambda models ranked together
+aic_resp <- function(resp) {
+  bm  <- fits_tree1[[paste0(resp, "_BM")]]
+  ou  <- fits_tree1[[paste0(resp, "_OU")]]
+  lam <- fits_tree1[[paste0(resp, "_lambda")]]
+  names(bm)  <- paste0(names(bm), "_BM")
+  names(ou)  <- paste0(names(ou), "_OU")
+  names(lam) <- paste0(names(lam), "_lambda")
+  aic_table(c(bm, ou, lam)) %>%
+    arrange(AICc) %>%
+    mutate(response = resp)
+}
+
+aic_tree1 <- bind_rows(aic_resp("asym"), aic_resp("ellip"))
+best_asym  <- aic_tree1 %>% filter(response == "asym")  %>% slice(1)
+best_ellip <- aic_tree1 %>% filter(response == "ellip") %>% slice(1)
+
+# Compare the key model under each correlation structure
+bm_vs_ou <- aic_tree1 %>%
+  filter(str_detect(model, "^hwi_mig_")) %>%
+  dplyr::select(response, model, AICc)
+
+# Coefficients of the key model (Pagel's lambda, tree 1: the best-fitting structure)
+coef_tab <- function(resp) {
+  tt <- summary(fits_tree1[[paste0(resp, "_lambda")]]$hwi_mig)$tTable
+  data.frame(response = resp, term = rownames(tt), tt, row.names = NULL, check.names = FALSE)
+}
+coef_tree1 <- bind_rows(coef_tab("asym"), coef_tab("ellip"))
+
+# Phylogenetic residuals of Stoddard's HWI model (lambda, tree 1), for Figure 5
+egg_dat <- egg_dat %>%
+  mutate(res_asym  = residuals(fits_tree1$asym_lambda$hwi),
+         res_ellip = residuals(fits_tree1$ellip_lambda$hwi))
+
+# Estimated lambda in the key model (tree 1)
+lam_est_asym  <- coef(fits_tree1$asym_lambda$hwi_mig$modelStruct$corStruct, unconstrained = FALSE)
+lam_est_ellip <- coef(fits_tree1$ellip_lambda$hwi_mig$modelStruct$corStruct, unconstrained = FALSE)
+
+lambda_asym  <- tree1_res$lambda_asym
+lambda_ellip <- tree1_res$lambda_ellip
+```
+
+```{r pgls-many-trees-summary}
+tree_results <- readRDS("tree_results.RDS")
+
+tree_table <- tree_results %>%
+  mutate(evo_model = factor(evo_model, levels = c("BM", "OU", "lambda"))) %>%
+  group_by(response, evo_model) %>%
+  summarise(
+    n_trees            = n(),
+    top_model          = names(sort(table(best), decreasing = TRUE))[1],
+    pct_best_hwi       = 100 * mean(best == "hwi"),
+    pct_best_mig       = 100 * mean(best %in% c("hwi_mig", "hwi_migrant", "mig")),
+    median_dAICc_mig   = median(dAICc_mig, na.rm = TRUE),
+    median_coef_migr   = median(coef_migratory, na.rm = TRUE),
+    pct_sig_migration  = 100 * mean(p_migration < 0.05, na.rm = TRUE),
+    median_dAICc_migrant = median(dAICc_migrant, na.rm = TRUE),
+    pct_sig_migrant    = 100 * mean(p_migrant < 0.05, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Values used in the text
+n_ou_used  <- n_distinct(tree_results$tree[tree_results$evo_model == "OU"])
+n_lam_used <- n_distinct(tree_results$tree[tree_results$evo_model == "lambda"])
+bm_asym  <- tree_table %>% filter(response == "asym",  evo_model == "BM")
+bm_ellip <- tree_table %>% filter(response == "ellip", evo_model == "BM")
+ou_asym  <- tree_table %>% filter(response == "asym",  evo_model == "OU")
+ou_ellip <- tree_table %>% filter(response == "ellip", evo_model == "OU")
+lam_asym  <- tree_table %>% filter(response == "asym",  evo_model == "lambda")
+lam_ellip <- tree_table %>% filter(response == "ellip", evo_model == "lambda")
+```
+
+```{r text-values}
+# Numbers and phrases used in the Results and Discussion text
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", paste("=", formatC(p, format = "f", digits = 3)))
+
+# Tree 1: best AICc under each structure, and how much better lambda was than OU and BM
+gap_tab <- aic_tree1 %>%
+  mutate(evo = str_extract(model, "BM|OU|lambda")) %>%
+  group_by(response, evo) %>%
+  summarise(best = min(AICc), .groups = "drop") %>%
+  pivot_wider(names_from = evo, values_from = best) %>%
+  mutate(lam_vs_ou = OU - lambda, lam_vs_bm = BM - lambda)
+gap_ou_asym  <- gap_tab$lam_vs_ou[gap_tab$response == "asym"]
+gap_ou_ellip <- gap_tab$lam_vs_ou[gap_tab$response == "ellip"]
+gap_bm_asym  <- gap_tab$lam_vs_bm[gap_tab$response == "asym"]
+gap_bm_ellip <- gap_tab$lam_vs_bm[gap_tab$response == "ellip"]
+
+# Tree 1, lambda: does HWI improve on body mass alone (the Stoddard et al. result)?
+aic_of <- function(resp, m) aic_tree1$AICc[aic_tree1$response == resp & aic_tree1$model == m]
+hwi_gain_asym  <- aic_of("asym", "mass_lambda")  - aic_of("asym", "hwi_lambda")
+hwi_gain_ellip <- aic_of("ellip", "mass_lambda") - aic_of("ellip", "hwi_lambda")
+
+# Tree 1, lambda key model: migration and HWI coefficients (Table 2)
+get_term <- function(resp, trm) coef_tree1 %>% filter(response == resp, term == trm)
+migr_asym  <- get_term("asym", "migrationmigratory");  migr_ellip <- get_term("ellip", "migrationmigratory")
+part_asym  <- get_term("asym", "migrationpartial");    part_ellip <- get_term("ellip", "migrationpartial")
+hwi_asym   <- get_term("asym", "HWI");                 hwi_ellip  <- get_term("ellip", "HWI")
+dir_word <- function(x) ifelse(x$Value > 0, "more", "less")
+sig_word <- function(x) ifelse(x$`p-value` < 0.05, "significantly", "not significantly")
+
+# Figure 5: mean phylogenetic residual by migratory status (lambda HWI model, tree 1)
+res_means <- egg_dat %>%
+  group_by(migration) %>%
+  summarise(asym = mean(res_asym), ellip = mean(res_ellip))
+group_label <- c(sedentary = "sedentary", partial = "partially migratory", migratory = "migratory")
+res_top_asym  <- group_label[as.character(res_means$migration[which.max(res_means$asym)])]
+res_top_ellip <- group_label[as.character(res_means$migration[which.max(res_means$ellip)])]
+
+# Overall verdict under Pagel's lambda, the best-fitting structure
+verdict <- function(pct) case_when(pct >= 75 ~ "consistent",
+                                   pct >= 25 ~ "partial and tree-dependent",
+                                   TRUE ~ "little")
+verdict_asym  <- verdict(lam_asym$pct_best_mig)
+verdict_ellip <- verdict(lam_ellip$pct_best_mig)
+bm_stronger <- bm_asym$pct_best_mig > lam_asym$pct_best_mig | bm_ellip$pct_best_mig > lam_ellip$pct_best_mig
+hwi_helps   <- hwi_gain_asym > 2 | hwi_gain_ellip > 2
+mig_none    <- verdict_asym == "little" & verdict_ellip == "little"
+mig_strong  <- verdict_asym == "consistent" | verdict_ellip == "consistent"
+
+hwi_sentence <- if (hwi_helps) {
+  "Like @stoddard2017, we found that flight ability matters:"
+} else {
+  "Unlike @stoddard2017, we found little evidence that flight ability matters once phylogeny is modeled with Pagel's lambda:"
+}
+link_sentence <- if (mig_none) {
+  "These results suggest that the link between egg shape and flight reported by @stoddard2017 reflects flight ability in general rather than migration specifically."
+} else if (mig_strong) {
+  "These results suggest that the link between egg shape and flight reported by @stoddard2017 is partly a link with migration: reproductive traits can carry the signature of the locomotor demands placed on the adult body."
+} else {
+  "These results suggest that the link between egg shape and flight reported by @stoddard2017 may be partly, but not consistently, a link with migration: reproductive traits can carry the signature of the locomotor demands placed on the adult body, but the evidence here depends on phylogenetic assumptions."
+}
+```
+
+# Introduction
+
+Bird eggs vary enormously in shape, from nearly spherical to long and pointed, yet the forces that shaped this diversity have been debated for centuries. In a study of about 1,400 species, @stoddard2017 described egg shape with two measures: asymmetry (how pointed one end is relative to the other) and ellipticity (how elongated the egg is). Using phylogenetic comparative methods, they found that species with greater flight ability, measured by the hand-wing index (HWI), tend to lay more asymmetric and elliptical eggs, and proposed that selection for a streamlined body in strong fliers constrains the shape of the egg the female can form. HWI is a widely used index of wing shape and dispersal ability, and across nearly all bird species it is higher in migratory birds than in sedentary ones [@sheard2020].
+
+Migration is one of the most demanding forms of flight, so if flight ability shapes eggs, migratory species might show this effect most strongly. However, because migrants also tend to have high HWI, it is unclear whether migration explains egg shape beyond what flight ability already explains. Here we ask: **do migratory birds lay more asymmetric or elliptical eggs than sedentary birds, once flight ability, body size and phylogeny are accounted for?** We hypothesized that migratory status would predict egg shape beyond HWI, with partial migrants falling between sedentary and fully migratory species; alternatively, migration may matter only because migrants have higher HWI. To test this, we combined the egg-shape data of @stoddard2017 with flight and migration data from AVONET [@tobias2022], and fit phylogenetic generalized least squares models under several models of trait evolution, compared with AICc across 100 BirdTree phylogenies [@jetz2012].
+
+# Methods
+
+Egg asymmetry and ellipticity for `r n_egg` extant bird species were taken from @stoddard2017; species represented by more than one row were averaged. Hand-wing index (HWI), body mass, and migratory status were taken from the BirdTree-taxonomy version of AVONET [@tobias2022], where migration is a category (1 = sedentary, 2 = partial migrant, 3 = migratory) rather than a distance. Species were joined by name after updating four egg-dataset names to BirdTree taxonomy, after which all egg species matched AVONET. Migratory status was analyzed both as three levels and as two (sedentary vs. migrant, combining partial and full migrants). We downloaded `r n_trees` phylogenies from the BirdTree Hackett posterior [@jetz2012] and pruned each to the `r n_species` species present in both datasets. We visualized egg shape against HWI and migratory status, and estimated phylogenetic signal in each shape variable with Pagel's λ.
+
+To test whether migration predicts egg shape beyond flight ability, we fit phylogenetic generalized least squares (PGLS) models with `gls()`, separately for asymmetry and ellipticity. The five models contained body mass (log) alone; HWI + mass (the flight-ability model of @stoddard2017); migration + mass; HWI + migration + mass; and HWI + migrant + mass. Each model was fit by maximum likelihood under three phylogenetic correlation structures: Brownian motion (`corBrownian`), Ornstein–Uhlenbeck (`corMartins`), and Pagel's λ (`corPagel`), in which λ scales the strength of phylogenetic covariance and is estimated from the data. Models were compared with AICc and AIC weights, and the effect of migration after HWI and mass was tested with a marginal *F*-test. To account for phylogenetic uncertainty, the BM and λ model sets were repeated on all `r n_trees` trees and the slower, poorer-fitting OU model set on the first `r n_ou_used` trees, in parallel with `future_lapply()`. Of the `r sum(tree_results$evo_model == "OU") * length(forms)` OU fits across trees, `r sum(tree_results$n_failed[tree_results$evo_model == "OU"])` failed to converge and were excluded; all BM and λ fits converged.
+
+# Results
+
+```{r fig1, fig.cap="Figure 1. Egg-shape morphospace: asymmetry against ellipticity for each species, colored by migratory status."}
+egg_dat %>%
+  ggplot(aes(x = ellip, y = asym, color = migration)) +
+  geom_point(alpha = 0.5) +
+  scale_color_viridis_d(end = 0.85) +
+  labs(x = "Ellipticity", y = "Asymmetry", color = "Migratory status") +
+  theme_classic()
+```
+
+```{r fig2, fig.cap="Figure 2. Egg shape against hand-wing index (HWI), with a linear fit for each migratory status (not corrected for phylogeny)."}
+egg_dat %>%
+  pivot_longer(c(asym, ellip), names_to = "shape", values_to = "value") %>%
+  mutate(shape = recode(shape, asym = "Asymmetry", ellip = "Ellipticity")) %>%
+  ggplot(aes(x = HWI, y = value, color = migration)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "lm", se = FALSE) +
+  facet_wrap(~shape, scales = "free_y") +
+  scale_color_viridis_d(end = 0.85) +
+  labs(x = "Hand-wing index", y = "Egg shape", color = "Migratory status") +
+  theme_classic()
+```
+
+```{r fig3, fig.cap="Figure 3. Asymmetry, ellipticity and hand-wing index by migratory status. Points mark group means."}
+egg_dat %>%
+  pivot_longer(c(asym, ellip, HWI), names_to = "variable", values_to = "value") %>%
+  mutate(variable = recode(variable, asym = "Asymmetry", ellip = "Ellipticity", HWI = "Hand-wing index")) %>%
+  ggplot(aes(x = migration, y = value)) +
+  geom_boxplot() +
+  stat_summary(fun = mean, geom = "point", size = 3) +
+  facet_wrap(~variable, scales = "free_y") +
+  labs(x = "Migratory status", y = NULL) +
+  theme_classic()
+```
+
+Of the `r n_species` species analyzed, `r mig_n["sedentary"]` were sedentary, `r mig_n["partial"]` partial migrants, and `r mig_n["migratory"]` migratory. Mean HWI rose from `r round(hwi_by_mig$mean_HWI[1], 1)` in sedentary species to `r round(hwi_by_mig$mean_HWI[3], 1)` in migratory species (Spearman *r* = `r round(hwi_mig_cor, 2)` between HWI and migratory status; Figure 3), so flight ability and migration overlap. Mean asymmetry was `r round(hwi_by_mig$mean_asym[1], 3)`, `r round(hwi_by_mig$mean_asym[2], 3)`, and `r round(hwi_by_mig$mean_asym[3], 3)` for sedentary, partial, and migratory species, and mean ellipticity was `r round(hwi_by_mig$mean_ellip[1], 3)`, `r round(hwi_by_mig$mean_ellip[2], 3)`, and `r round(hwi_by_mig$mean_ellip[3], 3)` (Figures 1–3). Both shape variables showed phylogenetic signal (asymmetry λ = `r round(lambda_asym$lambda, 2)`, ellipticity λ = `r round(lambda_ellip$lambda, 2)`).
+
+```{r table1}
+aic_tree1 %>%
+  mutate(response = recode(response, asym = "Asymmetry", ellip = "Ellipticity")) %>%
+  dplyr::select(response, model, AICc, dAICc, weight) %>%
+  knitr::kable(digits = 3,
+               col.names = c("Response", "Model", "AICc", "Delta AICc", "AIC weight"),
+               caption = "Table 1. PGLS models on tree 1, ranked by AICc within each response. BM = Brownian motion, OU = Ornstein-Uhlenbeck, lambda = Pagel's lambda.")
+```
+
+```{r table2}
+coef_tree1 %>%
+  mutate(response = recode(response, asym = "Asymmetry", ellip = "Ellipticity")) %>%
+  knitr::kable(digits = 4,
+               caption = "Table 2. Coefficients of the HWI + migration + mass model (Pagel's lambda, tree 1). Migration effects are relative to sedentary species.")
+```
+
+On tree 1, Pagel's λ models fit far better than the other structures: the best λ model was `r round(gap_ou_asym, 1)` AICc units lower than the best OU model and `r round(gap_bm_asym, 1)` lower than the best BM model for asymmetry, and `r round(gap_ou_ellip, 1)` and `r round(gap_bm_ellip, 1)` units lower for ellipticity (Table 1). The estimated λ in the key model was `r round(lam_est_asym, 2)` for asymmetry and `r round(lam_est_ellip, 2)` for ellipticity. The best model for asymmetry was `r best_asym$model` (AIC weight = `r round(best_asym$weight, 2)`) and the best model for ellipticity was `r best_ellip$model` (AIC weight = `r round(best_ellip$weight, 2)`). In the HWI + migration + mass λ model, eggs of migratory species were `r sig_word(migr_asym)` `r dir_word(migr_asym)` asymmetric than those of sedentary species (estimate = `r signif(migr_asym$Value, 2)`, *p* `r fmt_p(migr_asym$"p-value")`) and were `r sig_word(migr_ellip)` `r dir_word(migr_ellip)` elliptical (estimate = `r signif(migr_ellip$Value, 2)`, *p* `r fmt_p(migr_ellip$"p-value")`). Partial migrants did not differ from sedentary species *p* `r fmt_p(part_asym$"p-value")` for asymmetry and *p* `r fmt_p(part_ellip$"p-value")` for ellipticity, and once migration was in the model, HWI had *p* `r fmt_p(hwi_asym$"p-value")` for asymmetry and *p* `r fmt_p(hwi_ellip$"p-value")` for ellipticity (Table 2).
+
+```{r table3}
+tree_table %>%
+  mutate(response = recode(response, asym = "Asymmetry", ellip = "Ellipticity")) %>%
+  knitr::kable(digits = 3,
+               col.names = c("Response", "Model", "Trees", "Most common best model", "% best: HWI only",
+                             "% best: includes migration", "Median dAICc (HWI vs. HWI + migration)",
+                             "Median migratory coef.", "% trees p < 0.05 (migration)",
+                             "Median dAICc (HWI vs. HWI + migrant)", "% trees p < 0.05 (migrant)"),
+               caption = "Table 3. PGLS results across BirdTree trees. dAICc above 2 means adding migratory status improved on the flight-ability (HWI) model.")
+```
+
+```{r fig4, fig.cap="Figure 4. Improvement in AICc from adding migratory status to the HWI model across trees (Pagel's lambda). Values right of the dashed line (2) favor including migration."}
+tree_results %>%
+  filter(evo_model == "lambda") %>%
+  pivot_longer(c(dAICc_mig, dAICc_migrant), names_to = "coding", values_to = "dAICc") %>%
+  mutate(coding = recode(coding, dAICc_mig = "3 levels", dAICc_migrant = "2 levels (migrant)"),
+         response = recode(response, asym = "Asymmetry", ellip = "Ellipticity")) %>%
+  ggplot(aes(x = dAICc, fill = coding)) +
+  geom_histogram(bins = 30, alpha = 0.6, position = "identity") +
+  geom_vline(xintercept = 2, linetype = "dashed") +
+  facet_wrap(~response, scales = "free") +
+  labs(x = "AICc(HWI) - AICc(HWI + migration)", y = "Number of trees", fill = "Migration coding") +
+  theme_classic()
+```
+
+```{r fig5, fig.cap="Figure 5. Phylogenetic residuals of the HWI + mass model (Pagel's lambda, tree 1) by migratory status. Compare groups with each other: GLS residuals are not centered on zero."}
+egg_dat %>%
+  pivot_longer(c(res_asym, res_ellip), names_to = "shape", values_to = "phylo_res") %>%
+  mutate(shape = recode(shape, res_asym = "Asymmetry", res_ellip = "Ellipticity")) %>%
+  ggplot(aes(x = migration, y = phylo_res)) +
+  geom_boxplot() +
+  stat_summary(fun = mean, geom = "point", size = 3) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_wrap(~shape, scales = "free_y") +
+  labs(x = "Migratory status", y = "Phylogenetic residual") +
+  theme_classic()
+```
+
+Across all `r lam_asym$n_trees` trees under Pagel's λ, the most common best model was `r lam_asym$top_model` for asymmetry and `r lam_ellip$top_model` for ellipticity. A model including migration was best on `r round(lam_asym$pct_best_mig)`% of trees for asymmetry and `r round(lam_ellip$pct_best_mig)`% for ellipticity, and the migration term was significant (*p* < 0.05) on `r round(lam_asym$pct_sig_migration)`% and `r round(lam_ellip$pct_sig_migration)`% of trees, respectively (Table 3, Figure 4). The median improvement in AICc from adding three-level migration to the HWI model was `r round(lam_asym$median_dAICc_mig, 2)` for asymmetry and `r round(lam_ellip$median_dAICc_mig, 2)` for ellipticity. For comparison, under the poorer-fitting BM structure a migration model was best on `r round(bm_asym$pct_best_mig)`% and `r round(bm_ellip$pct_best_mig)`% of trees, and under OU on `r round(ou_asym$pct_best_mig)`% and `r round(ou_ellip$pct_best_mig)`% of `r ou_asym$n_trees` trees (Table 3). After accounting for HWI, body mass and phylogeny (λ, tree 1), the highest mean residual asymmetry was in `r res_top_asym` species and the highest mean residual ellipticity in `r res_top_ellip` species (Figure 5), i.e. those species' eggs were more asymmetric or elliptical than their flight ability alone predicts. (GLS residuals are not centered on zero, so groups should be compared with each other rather than with zero.)
+
+# Discussion
+
+We asked whether migratory birds lay more asymmetric or elliptical eggs than sedentary birds once flight ability, body size and phylogeny are accounted for. Under Pagel's λ, which fit far better than Brownian motion or OU, the answer differed between the two shape measures. For asymmetry, adding migratory status to HWI and body mass improved the model on all 100 trees, and migration was significant on 87% of them: fully migratory species laid slightly more asymmetric eggs than sedentary species (+0.008 on tree 1, compared with mean asymmetry of 0.13–0.17), while partial migrants did not differ from sedentary species. For ellipticity, the HWI model was best on every tree and migration added nothing. Like @stoddard2017, we found that flight ability matters: on tree 1, adding HWI to body mass improved AICc by 23.8 units for asymmetry and 9.7 for ellipticity, and HWI remained significant after migration was added. Because HWI is itself higher in migrants (*r* = 0.45), as @sheard2020 showed across nearly all birds, the two predictors overlap, which likely explains why the migration effect on asymmetry is small and why the margin over the HWI-only model was modest (median ΔAICc = 2.8). The choice of evolutionary model also mattered: under plain Brownian motion, which fit far worse, migration appeared to predict ellipticity on 89% of trees, a result that disappeared under λ.
+
+These results suggest that the link between egg shape and flight reported by @stoddard2017 is partly a link with migration, but only for asymmetry and only for full migrants: reproductive traits can carry the signature of the locomotor demands placed on the adult body, but the effect is small relative to flight ability itself. Several limitations temper this conclusion. Migratory status in AVONET is a three-level category rather than a migration distance [@tobias2022], so strong long-distance migrants and short-distance migrants are grouped together. Our trees come from the BirdTree posterior, in which many species are placed by taxonomy rather than genetic data [@jetz2012]; the 100 trees capture this uncertainty but are not independent tests. Finally, other drivers of egg shape, such as clutch size and nest type, were not included. A useful next step would be to repeat these models with a continuous migration-distance variable and with nest and clutch traits as covariates, to test whether migration distance, rather than migratory status, predicts egg shape.
+
+# Author Contributions
+
+Ahmed Sajanlal came up with the research question, building on Stoddard et al. (2017), and designed the study. That included choosing the datasets (Stoddard egg-shape data, AVONET and BirdTree), deciding to code migratory status two ways (full migrants only, and partial plus full migrants), and planning the model comparisons: PGLS under Brownian motion and Ornstein-Uhlenbeck models, compared with AIC. He did the literature review and analyzed and interpreted the results for both egg-shape measures, asymmetry and ellipticity. He wrote the Introduction and Discussion.
+Jolene Roohan set up the GitHub repository and wrote the R code. Her code cleaned and joined the datasets, fit the PGLS models, ran the multi-tree analysis in parallel with future_lapply, and made the figures. She ran all the analyses on her machine and wrote the Methods and Results.
+Both authors edited the final report.
+
+# AI-Use Statement
+
+We used Claude (Anthropic) to help plan the workflow, match species names between datasets, and prune the BirdTree phylogenies to our species. All analyses, interpretation and writing were done by the authors and the previous modules from this class were utilized as guides.
+
+# References

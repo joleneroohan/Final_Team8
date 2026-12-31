@@ -1,0 +1,264 @@
+---
+title: "Is the migration effect on egg shape driven by shorebirds? (1,000 trees)"
+author: "Jolene Roohan, Ahmed Sajanlal"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    code_folding: hide
+---
+
+<!--
+HOW TO RUN
+1. Put this file in one folder with:
+     aaj1945_datas1_egg_shape_by_species_v2.xlsx
+     avonet_birdtree.csv
+     trees_hackett_1000_pruned.rds        (all 1,000 trees)
+2. Run the chunks in order, or click Knit.
+The "run-all-trees" chunk is the slow one. It saves shorebird_1000trees_results.RDS,
+and later runs load that file instead of refitting. Delete it to start over.
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+if (!requireNamespace("phylolm", quietly = TRUE)) {
+  install.packages("phylolm", repos = "https://cloud.r-project.org")
+}
+
+library(tidyverse)
+library(readxl)
+library(ape)
+library(phylolm)
+library(future)
+library(future.apply)
+
+n_trees      <- 1000                                    # set to 10 for a quick try
+results_file <- "shorebird_1000trees_results.RDS"
+```
+
+# Data
+
+```{r data-join}
+# Same cleaning steps as Final_Team8.Rmd
+egg <- read_excel("aaj1945_datas1_egg_shape_by_species_v2.xlsx",
+                  sheet = "Supplemental Data File S1") %>%
+  filter(!is.na(Species), Species != "NA", Order != "EXTINCT") %>%
+  mutate(species = str_remove(Species, "1$"),
+         species = str_trim(species),
+         species = str_replace_all(species, " ", "_"),
+         species = recode(species,
+                          Caprimulgus_vexillarius = "Macrodipteryx_vexillarius",
+                          Burhinus_vermicularis   = "Burhinus_vermiculatus",
+                          Amaurornis_olivaceus    = "Amaurornis_olivacea",
+                          Bubo_scandiacus         = "Bubo_scandiaca")) %>%
+  group_by(species) %>%
+  summarise(asym = mean(Asymmetry), ellip = mean(Ellipticity))
+
+avonet <- read_csv("avonet_birdtree.csv", show_col_types = FALSE) %>%
+  mutate(species = str_replace_all(Species3, " ", "_")) %>%
+  dplyr::select(species, order = Order3, HWI = `Hand-Wing.Index`, Mass, Migration)
+
+egg_dat <- egg %>%
+  inner_join(avonet, by = "species") %>%
+  drop_na() %>%
+  mutate(log_mass  = log(Mass),
+         migration = factor(Migration, levels = 1:3,
+                            labels = c("sedentary", "partial", "migratory")),
+         shorebird = order == "Charadriiformes")   # shorebirds, plus gulls, terns and auks
+
+# All 1,000 BirdTree trees (Hackett backbone), already pruned to our species
+phy <- unclass(readRDS("trees_hackett_1000_pruned.rds"))[seq_len(n_trees)]
+
+egg_dat <- egg_dat %>% filter(species %in% phy[[1]]$tip.label) %>% as.data.frame()
+rownames(egg_dat) <- egg_dat$species               # phylolm matches rows to tips by row name
+
+all_sp     <- egg_dat$species
+no_shore   <- egg_dat$species[!egg_dat$shorebird]
+big_orders <- egg_dat %>% count(order) %>% filter(n >= 20) %>% pull(order)
+
+# Migration mix of the shorebirds, used for the matched random removals
+shore_mix  <- table(egg_dat$migration[egg_dat$shorebird])
+other_by_mig <- split(no_shore, egg_dat[no_shore, "migration"])
+
+egg_dat %>%
+  mutate(group = if_else(shorebird, "Shorebirds", "All other birds")) %>%
+  group_by(group) %>%
+  summarise(species = n(),
+            sedentary = sum(migration == "sedentary"),
+            partial = sum(migration == "partial"),
+            migratory = sum(migration == "migratory"),
+            mean_asym = mean(asym),
+            mean_ellip = mean(ellip)) %>%
+  knitr::kable(digits = 3, caption = "Table 1. Shorebirds compared with all other species.")
+```
+
+# Models
+
+```{r model-functions}
+# One tree, one set of species: does migration improve on HWI + mass?
+# PGLS with Pagel's lambda (same model as gls() + corPagel(), but much faster)
+compare_models <- function(tree, keep, resp) {
+  d  <- egg_dat[keep, ]
+  tr <- ape::keep.tip(tree, keep)
+
+  m_hwi <- phylolm::phylolm(as.formula(paste(resp, "~ HWI + log_mass")),
+                            data = d, phy = tr, model = "lambda")
+  m_mig <- phylolm::phylolm(as.formula(paste(resp, "~ HWI + migration + log_mass")),
+                            data = d, phy = tr, model = "lambda")
+
+  n <- nrow(d)
+  aicc <- function(m) {
+    k <- length(coef(m)) + 2                              # coefficients + sigma2 + lambda
+    -2 * as.numeric(m$logLik) + 2 * k + 2 * k * (k + 1) / (n - k - 1)
+  }
+
+  # F-test of the migration term (both levels together), as in the main report
+  terms <- c("migrationpartial", "migrationmigratory")
+  b <- coef(m_mig)[terms]
+  V <- vcov(m_mig)[terms, terms]
+  F_mig <- as.numeric(t(b) %*% solve(V) %*% b) / 2
+
+  data.frame(response    = resp,
+             n_species   = n,
+             dAICc       = aicc(m_hwi) - aicc(m_mig),     # > 2: adding migration helps
+             coef_migr   = unname(b["migrationmigratory"]),
+             p_migration = pf(F_mig, 2, n - length(coef(m_mig)), lower.tail = FALSE))
+}
+
+# Every test for ONE tree
+run_tree <- function(tree) {
+  # Test 1: with and without shorebirds, both egg-shape measures
+  test1 <- rbind(
+    cbind(test = "main", dataset = "All species",        compare_models(tree, all_sp,   "asym")),
+    cbind(test = "main", dataset = "Without shorebirds", compare_models(tree, no_shore, "asym")),
+    cbind(test = "main", dataset = "All species",        compare_models(tree, all_sp,   "ellip")),
+    cbind(test = "main", dataset = "Without shorebirds", compare_models(tree, no_shore, "ellip"))
+  )
+
+  # Test 2: drop random non-shorebirds instead (same number, same migration mix)
+  drop <- unlist(lapply(names(shore_mix), function(m) sample(other_by_mig[[m]], shore_mix[[m]])))
+  test2 <- cbind(test = "random", dataset = "Random removal",
+                 compare_models(tree, setdiff(all_sp, drop), "asym"))
+
+  # Test 3: leave out each other large order in turn (shorebirds are already in Test 1)
+  test3 <- do.call(rbind, lapply(setdiff(big_orders, "Charadriiformes"), function(o) {
+    cbind(test = "order", dataset = o,
+          compare_models(tree, egg_dat$species[egg_dat$order != o], "asym"))
+  }))
+
+  rbind(test1, test2, test3)
+}
+```
+
+```{r run-all-trees}
+if (file.exists(results_file)) {
+  results <- readRDS(results_file)
+} else {
+  plan(multisession, workers = max(1, availableCores(omit = 2)))
+  t_run <- system.time({
+    res_l <- future_lapply(phy, run_tree, future.seed = 3140)
+  })
+  plan(sequential)
+  print(t_run)
+
+  results <- bind_rows(res_l, .id = "tree") %>% mutate(tree = as.integer(tree))
+  saveRDS(results, results_file)
+}
+n_done <- n_distinct(results$tree)
+```
+
+# Test 1: With and without shorebirds
+
+```{r test1}
+summarise_runs <- function(d) {
+  d %>% summarise(n_species    = first(n_species),
+                  median_dAICc = median(dAICc),
+                  low_dAICc    = quantile(dAICc, 0.025),
+                  high_dAICc   = quantile(dAICc, 0.975),
+                  pct_helps    = 100 * mean(dAICc > 2),
+                  median_coef  = median(coef_migr),
+                  pct_sig      = 100 * mean(p_migration < 0.05),
+                  .groups = "drop")
+}
+nice_names <- c("Species", "Median dAICc", "2.5%", "97.5%", "% trees dAICc > 2",
+                "Median migratory coef.", "% trees p < 0.05 (migration)")
+
+main_tab <- results %>% filter(test == "main") %>% group_by(response, dataset) %>% summarise_runs()
+
+main_tab %>%
+  mutate(response = recode(response, asym = "Asymmetry", ellip = "Ellipticity")) %>%
+  knitr::kable(digits = 4, col.names = c("Response", "Dataset", nice_names),
+               caption = paste("Table 2. Adding migration to the HWI model across", n_done,
+                               "trees. dAICc above 2 means migration helps."))
+```
+
+```{r fig1, fig.width=8, fig.height=4, fig.cap="Figure 1. Improvement in AICc from adding migration, one value per tree. Right of the dashed line (2) favors including migration."}
+results %>%
+  filter(test == "main") %>%
+  mutate(response = recode(response, asym = "Asymmetry", ellip = "Ellipticity")) %>%
+  ggplot(aes(x = dAICc, fill = dataset)) +
+  geom_histogram(binwidth = 0.1, alpha = 0.7, position = "identity") +
+  geom_vline(xintercept = 2, linetype = "dashed") +
+  facet_wrap(~response) +
+  scale_fill_manual(values = c("All species" = "#257de0", "Without shorebirds" = "#f47230")) +
+  labs(x = "AICc(HWI) - AICc(HWI + migration)", y = "Number of trees", fill = NULL) +
+  theme_classic()
+```
+
+# Test 2: Shorebirds, or just fewer species?
+
+On each tree we also dropped `r sum(shore_mix)` random non-shorebird species with the same mix of sedentary, partial and migratory birds. If that hurts the migration effect as much as dropping shorebirds does, sample size alone could explain Test 1.
+
+```{r test2}
+# Pair each random removal with the shorebird removal on the SAME tree
+shore_runs <- results %>%
+  filter(test == "main", response == "asym", dataset == "Without shorebirds") %>%
+  dplyr::select(tree, dAICc_shore = dAICc, coef_shore = coef_migr)
+random_runs <- results %>% filter(test == "random") %>% left_join(shore_runs, by = "tree")
+
+pct_low_dAICc <- 100 * mean(random_runs$dAICc <= random_runs$dAICc_shore)
+pct_low_coef  <- 100 * mean(random_runs$coef_migr <= random_runs$coef_shore)
+```
+
+```{r fig2, fig.width=8, fig.height=4, fig.cap="Figure 2. Asymmetry: random removals compared with removing shorebirds, one of each per tree. Dashed line = 2."}
+random_runs %>%
+  dplyr::select(tree, `Random removal` = dAICc, `Shorebirds removed` = dAICc_shore) %>%
+  pivot_longer(-tree, names_to = "removal", values_to = "dAICc") %>%
+  ggplot(aes(x = dAICc, fill = removal)) +
+  geom_histogram(binwidth = 0.25, alpha = 0.7, position = "identity") +
+  geom_vline(xintercept = 2, linetype = "dashed") +
+  scale_fill_manual(values = c("Random removal" = "grey60", "Shorebirds removed" = "#f47230")) +
+  labs(x = "AICc(HWI) - AICc(HWI + migration)", y = "Number of trees", fill = NULL) +
+  theme_classic()
+```
+
+Median dAICc was `r round(median(random_runs$dAICc), 2)` after random removals and `r round(median(random_runs$dAICc_shore), 2)` after removing shorebirds. `r round(pct_low_dAICc, 1)`% of random removals lowered dAICc as much as removing shorebirds did, and `r round(pct_low_coef, 1)`% shrank the migratory coefficient as much.
+
+# Test 3: Shorebirds compared with other orders
+
+```{r test3}
+order_tab <- results %>%
+  filter(response == "asym",
+         test == "order" | (test == "main" & dataset == "Without shorebirds")) %>%
+  mutate(dataset = if_else(test == "main", "Charadriiformes", dataset)) %>%
+  group_by(dataset) %>%
+  summarise_runs() %>%
+  mutate(n_species = nrow(egg_dat) - n_species) %>%        # show species dropped, not kept
+  arrange(median_dAICc)
+
+order_tab %>%
+  knitr::kable(digits = 4, col.names = c("Order left out", "Species dropped", nice_names[-1]),
+               caption = "Table 3. Asymmetry models with one order left out at a time, weakest support for migration first.")
+```
+
+# Summary
+
+```{r summary-values, include=FALSE}
+a_all <- main_tab %>% filter(response == "asym", dataset == "All species")
+a_no  <- main_tab %>% filter(response == "asym", dataset == "Without shorebirds")
+```
+
+- **All species (`r n_done` trees):** adding migration improved the asymmetry model by a median of `r round(a_all$median_dAICc, 2)` AICc units and was significant on `r round(a_all$pct_sig, 1)`% of trees (migratory coefficient = `r signif(a_all$median_coef, 2)`).
+- **Without shorebirds:** the improvement was `r round(a_no$median_dAICc, 2)` units, significant on `r round(a_no$pct_sig, 1)`% of trees (coefficient = `r signif(a_no$median_coef, 2)`).
+- **Sample-size control:** `r round(pct_low_dAICc, 1)`% of random removals weakened support for migration as much as removing shorebirds did. A small percentage points to shorebirds specifically.
+- **Other orders:** leaving out shorebirds ranked `r which(order_tab$dataset == "Charadriiformes")` of `r nrow(order_tab)` (1 = weakest support for migration left).
